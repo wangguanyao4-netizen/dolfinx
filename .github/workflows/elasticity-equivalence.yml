@@ -1,0 +1,202 @@
+name: Elasticity numerical equivalence (isolated validation)
+on:
+  push:
+    branches:
+      - validation/elasticity-equivalence
+    paths:
+      - .github/workflows/elasticity-equivalence.yml
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Original versus refactored (1 and 3 MPI ranks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact public demo sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p original proposed
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/FEniCS/dolfinx/d7e4421a20fff7266179d5bf85c5bc44ad6a9652/python/demo/demo_elasticity.py' -o original/demo_elasticity.py
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/wangguanyao4-netizen/dolfinx/53a2b706883595e749042bb68c1cf402c50f54cf/python/demo/demo_elasticity.py' -o proposed/demo_elasticity.py
+          test "$(git hash-object original/demo_elasticity.py)" = a124be9ed42e7c62309a64350ff899bdce2153b4
+          test "$(git hash-object proposed/demo_elasticity.py)" = a9f1098e2a3df3363cd2040ab45f3c1b82556d94
+          echo "Both source blobs verified."
+      - name: Pull official FEniCS DOLFINx image and record digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=docker.io/dolfinx/dolfinx:nightly
+          if ! docker pull "$image"; then
+            image=ghcr.io/fenics/dolfinx/dolfinx:nightly
+            docker pull "$image"
+          fi
+          docker image inspect --format '{{index .RepoDigests 0}}' "$image"
+          echo "DOLFINX_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$image")" >> "$GITHUB_ENV"
+      - name: Run full displacement and stress equivalence checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > validate_equivalence.py <<'PYCODE'
+          #!/usr/bin/env python3
+          """Compare the original and refactored DOLFINx elasticity demo in fresh processes."""
+          import argparse
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import subprocess
+          import sys
+          import tempfile
+
+          import numpy as np
+
+
+          def collect_owned(field, comm):
+              """Collect global coordinates and values of owned (not ghost) degrees of freedom."""
+              V = field.function_space
+              n = V.dofmap.index_map.size_local
+              bs = V.dofmap.index_map_bs
+              coords = V.tabulate_dof_coordinates()[:n].copy()
+              vals = field.x.array[: n * bs].reshape(n, bs).copy()
+              assert coords.shape == (n, 3), coords.shape
+              gathered = comm.gather((coords, vals), root=0)
+              if comm.rank != 0:
+                  return None
+              coords = np.concatenate([x for x, _ in gathered])
+              vals = np.concatenate([v for _, v in gathered])
+              order = np.lexsort((coords[:, 2], coords[:, 1], coords[:, 0]))
+              coords, vals = coords[order], vals[order]
+              assert np.isfinite(coords).all() and np.isfinite(vals).all()
+              # The P1 vertices and DG0 cell centers of this mesh are unique.
+              assert not np.any(np.all(np.diff(coords, axis=0) == 0, axis=1))
+              return coords, vals
+
+
+          def capture(script, destination):
+              """Run exactly the requested demo and export the numerical fields for comparison."""
+              import dolfinx
+              from mpi4py import MPI
+              from petsc4py import PETSc
+
+              comm = MPI.COMM_WORLD
+              PETSc.Options()["ksp_error_if_not_converged"] = True
+              ns = runpy.run_path(str(script), run_name="__main__")
+              u = collect_owned(ns["uh"], comm)
+              stress = collect_owned(ns["sigma_vm_h"], comm)
+              if comm.rank == 0:
+                  if dolfinx.has_hdf5:
+                      for basename in ("displacements", "von_mises_stress"):
+                          for ext in (".xdmf", ".h5"):
+                              path = Path("out_elasticity") / (basename + ext)
+                              assert path.is_file() and path.stat().st_size > 0, path
+                  np.savez(
+                      destination,
+                      u_coords=u[0],
+                      u=u[1],
+                      stress_coords=stress[0],
+                      stress=stress[1],
+                      unorm=float(ns["unorm"]),
+                      dolfinx_version=dolfinx.__version__,
+                      petsc_version=".".join(map(str, PETSc.Sys.getVersion())),
+                      mpi_size=comm.size,
+                      hdf5=dolfinx.has_hdf5,
+                  )
+
+
+          def compare(a, b, tol):
+              """Require matching global DOFs, finite nontrivial fields and small normalized errors."""
+              report = {}
+              for key in ("u", "stress"):
+                  np.testing.assert_allclose(a[key + "_coords"], b[key + "_coords"], rtol=0, atol=1e-12)
+                  assert a[key].shape == b[key].shape, (a[key].shape, b[key].shape)
+                  x, y = a[key], b[key]
+                  assert np.isfinite(x).all() and np.isfinite(y).all()
+                  scale_l2 = np.linalg.norm(x)
+                  scale_max = np.max(np.abs(x))
+                  assert scale_l2 > 0 and scale_max > 0
+                  diff = x - y
+                  rel_l2 = float(np.linalg.norm(diff) / scale_l2)
+                  rel_max = float(np.max(np.abs(diff)) / scale_max)
+                  report[key] = {
+                      "shape": list(x.shape),
+                      "baseline_l2": float(scale_l2),
+                      "refactored_l2": float(np.linalg.norm(y)),
+                      "relative_l2_error": rel_l2,
+                      "relative_max_error": rel_max,
+                      "max_absolute_error": float(np.max(np.abs(diff))),
+                  }
+                  assert rel_l2 <= tol and rel_max <= tol, (key, report[key], tol)
+              np.testing.assert_allclose(a["unorm"], b["unorm"], rtol=tol, atol=0)
+              for key in ("dolfinx_version", "petsc_version", "mpi_size", "hdf5"):
+                  np.testing.assert_equal(a[key], b[key])
+              report["printed_displacement_norm"] = [float(a["unorm"]), float(b["unorm"])]
+              report["dolfinx_version"] = str(a["dolfinx_version"])
+              report["petsc_version"] = str(a["petsc_version"])
+              report["hdf5_output_checked"] = bool(a["hdf5"])
+              report["mpi_size"] = int(a["mpi_size"])
+              return report
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--original", type=Path)
+              parser.add_argument("--refactored", type=Path)
+              parser.add_argument("--procs", nargs="+", type=int, default=[1, 3])
+              parser.add_argument("--tol", type=float, default=1e-8)
+              parser.add_argument("--results", type=Path, default=Path("equivalence-results"))
+              parser.add_argument("--capture", nargs=2, type=Path, metavar=("SCRIPT", "DESTINATION"))
+              args = parser.parse_args()
+              if args.capture:
+                  capture(*args.capture)
+                  return
+              if not args.original or not args.refactored:
+                  parser.error("--original and --refactored are required")
+              if not all(n > 0 for n in args.procs) or args.tol <= 0:
+                  parser.error("MPI process counts and tolerance must be positive")
+              paths = [args.original.resolve(), args.refactored.resolve()]
+              output = args.results.resolve()
+              output.mkdir(parents=True, exist_ok=True)
+              driver = Path(__file__).resolve()
+              env = os.environ.copy()
+              env.update({"OMPI_ALLOW_RUN_AS_ROOT": "1", "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+                          "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+              results = []
+              for n in args.procs:
+                  data = []
+                  for label, script in zip(("original", "refactored"), paths, strict=True):
+                      output_file = output / f"{label}-np{n}.npz"
+                      command = [sys.executable, str(driver), "--capture", str(script), str(output_file)]
+                      if n != 1:
+                          command = ["mpiexec", "-n", str(n), *command]
+                      with tempfile.TemporaryDirectory(prefix=f"elasticity-{label}-np{n}-") as work:
+                          proc = subprocess.run(command, cwd=work, env=env, capture_output=True,
+                                                text=True, timeout=300)
+                      (output / f"{label}-np{n}.log").write_text(proc.stdout + proc.stderr)
+                      if proc.returncode:
+                          print(proc.stdout[-4000:], proc.stderr[-4000:], file=sys.stderr)
+                          proc.check_returncode()
+                      with np.load(output_file) as archive:
+                          data.append(dict(archive))
+                  result = compare(*data, args.tol)
+                  results.append(result)
+                  print(json.dumps(result, indent=2), flush=True)
+              (output / "report.json").write_text(json.dumps(results, indent=2) + "\n")
+              print("PASS: all requested MPI configurations agree.", flush=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PYCODE
+          docker run --rm --volume "$PWD:/work" --workdir /work "$DOLFINX_IMAGE_ID" python3 validate_equivalence.py --original original/demo_elasticity.py --refactored proposed/demo_elasticity.py --procs 1 3 --tol 1e-8
+          cat equivalence-results/report.json
+      - name: Print solver logs if comparison fails
+        if: failure()
+        shell: bash
+        run: |
+          for log in equivalence-results/*.log; do
+            [ -f "$log" ] || continue
+            echo "=== $log ==="
+            tail -n 60 "$log"
+          done
