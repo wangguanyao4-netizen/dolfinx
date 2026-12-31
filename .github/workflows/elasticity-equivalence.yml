@@ -27,11 +27,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          image=docker.io/dolfinx/dolfinx:nightly
-          if ! docker pull "$image"; then
-            image=ghcr.io/fenics/dolfinx/dolfinx:nightly
-            docker pull "$image"
-          fi
+          image=docker.io/dolfinx/dolfinx@sha256:06aa9d0a010f5820845c48d97e3d5571372e5454bd9b883bd8c0e7f068fb3589
+          docker pull "$image"
           docker image inspect --format '{{index .RepoDigests 0}}' "$image"
           echo "DOLFINX_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$image")" >> "$GITHUB_ENV"
       - name: Run full displacement and stress equivalence checks
@@ -169,7 +166,7 @@ jobs:
                       output_file = output / f"{label}-np{n}.npz"
                       command = [sys.executable, str(driver), "--capture", str(script), str(output_file)]
                       if n != 1:
-                          command = ["mpiexec", "-n", str(n), *command]
+                          command = ["mpiexec", "--oversubscribe", "--bind-to", "none", "-n", str(n), *command]
                       with tempfile.TemporaryDirectory(prefix=f"elasticity-{label}-np{n}-") as work:
                           proc = subprocess.run(command, cwd=work, env=env, capture_output=True,
                                                 text=True, timeout=300)
